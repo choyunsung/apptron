@@ -6,9 +6,10 @@ import { ADMIN_USERS, HOST_DOMAIN, PUBLISH_DOMAINS } from "./config";
 import { Context, parseContext } from "./context";
 import * as projects from "./projects";
 import * as publicsite from "./public";
+
 export class Session extends Container {
     defaultPort = 8080;
-    sleepAfter = "1h";
+    sleepAfter = "2h";
 }
 
 const CORS_HEADERS = {
@@ -18,13 +19,13 @@ const CORS_HEADERS = {
     "Vary": "Origin",
 };
 
-function applyCORS(resp: Response) {
+function applyHeaders(resp: Response, headers: Record<string, string>) {
     const newresp = new Response(resp.body, {
         status: resp.status,
         statusText: resp.statusText,
         headers: new Headers(resp.headers)
     });
-    for (const [key, value] of Object.entries(CORS_HEADERS)) {
+    for (const [key, value] of Object.entries(headers)) {
         newresp.headers.set(key, value);
     }
     return newresp;
@@ -34,6 +35,8 @@ export default {
     async fetch(req: Request, env: any) {
         const url = new URL(req.url);
         const ctx = parseContext(req, env);
+
+        // console.log(ctx);
 
         if (
             ctx.portDomain ||
@@ -61,7 +64,7 @@ export default {
             return new Response("", { status: 200 });
         }
 
-        if (ctx.envDomain && url.pathname.startsWith("/edit/")) {
+        if (ctx.envDomain && (url.pathname.startsWith("/edit/")||url.pathname.startsWith("/console/"))) {
             const project = await projects.getByUUID(env, ctx.subdomain);
             if (project === null) {
                 return new Response("Not Found", { status: 404 });
@@ -145,9 +148,10 @@ export default {
             return handleR2FS(req, env, "/data");
         }
 
-        // <username>.apptron.dev/edit/<env-name>
-        if (url.pathname.startsWith("/edit/")) {
+        // <username>.apptron.dev/<mode>/<env-name>
+        if (url.pathname.startsWith("/edit/")||url.pathname.startsWith("/console/")) {
             const parts = url.pathname.split("/");
+            const mode = parts[1];
             const envName = parts[2];
             const project = await projects.getByName(env, ctx.subdomain, envName);
             if (project === null) {
@@ -157,7 +161,7 @@ export default {
                 return new Response("Not Found", { status: 404 });
                 // return new Response("Forbidden", { status: 403 });
             }
-            return await envPage(req, env, project, "/edit/"+envName);
+            return await envPage(req, env, project, `/${mode}/${envName}`);
         }
 
         if (url.pathname === "/" && req.method === "GET") {
@@ -190,9 +194,9 @@ export default {
         }
         
         if (ctx.userDomain && url.pathname.startsWith("/projects")) {
-            return applyCORS(await projects.handle(req, env, ctx));
+            return applyHeaders(await projects.handle(req, env, ctx), CORS_HEADERS);
         }
-
+        // also add to wrangler.toml run_worker_first field
         if (["/signin", "/signout", "/shell", "/dashboard", "/debug"].includes(url.pathname)) {
             const resp = await env.assets.fetch(req);
 
@@ -205,6 +209,17 @@ export default {
                 "auth-url": env.AUTH_URL
             });
         }
+
+        // final fallback: serve 404 page without changing URL
+        // if (req.method === "GET" && url.pathname !== "/404") {
+        //     const notFoundReq = new Request(new URL("/404", req.url).toString(), req);
+        //     const notFoundResp = await env.assets.fetch(notFoundReq);
+
+        //     return new Response(notFoundResp.body, {
+        //         status: 404,
+        //         headers: notFoundResp.headers,
+        //     });
+        // }
 
         return env.assets.fetch(req);
     },
@@ -241,7 +256,8 @@ async function envPage(req: Request, env: any, project: any, path: string) {
         status: envResp.status,
         statusText: envResp.statusText,
         headers: new Headers(envResp.headers)
-    });
+    }); 
+    resp.headers.set("Content-Security-Policy", "frame-ancestors *");
     // resp.headers.set("Cross-Origin-Opener-Policy", "same-origin");
     // resp.headers.set("Cross-Origin-Embedder-Policy", "require-corp");
     // resp.headers.set("Cross-Origin-Resource-Policy", "cross-origin");

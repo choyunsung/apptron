@@ -19,11 +19,16 @@ import (
 	"syscall/js"
 	"time"
 
+	"github.com/hugelgupf/p9/p9"
+	"github.com/u-root/uio/ulog"
 	"tractor.dev/toolkit-go/engine/cli"
 	"tractor.dev/wanix"
 	"tractor.dev/wanix/fs"
+	"tractor.dev/wanix/fs/cowfs"
+	"tractor.dev/wanix/fs/fskit"
 	"tractor.dev/wanix/fs/httpfs"
 	"tractor.dev/wanix/fs/memfs"
+	"tractor.dev/wanix/fs/p9kit"
 	"tractor.dev/wanix/fs/syncfs"
 	"tractor.dev/wanix/fs/tarfs"
 	"tractor.dev/wanix/vfs/pipe"
@@ -37,6 +42,8 @@ import (
 	wanixruntime "tractor.dev/wanix/web/runtime"
 )
 
+var Version string
+
 // todo: centralize or make based on jwt claims
 // there is also admins defined in the cloudflare worker
 var admins = []string{"progrium"}
@@ -46,7 +53,7 @@ func updateLoader(text string) {
 	if loader.IsUndefined() {
 		return
 	}
-	loader.Call("querySelector", "p").Set("textContent", text)
+	loader.Call("querySelector", ".loader-status").Set("textContent", text)
 }
 
 func main() {
@@ -73,6 +80,16 @@ func main() {
 			username = user.Get("username").String()
 			userID = user.Get("user_id").String()
 		}
+	}
+
+	mode := "edit"
+	if !apptronCfg.Get("mode").IsUndefined() {
+		mode = apptronCfg.Get("mode").String()
+	}
+
+	embedded := false
+	if !apptronCfg.Get("embedded").IsUndefined() {
+		embedded = apptronCfg.Get("embedded").Bool()
 	}
 
 	envUUID := ""
@@ -113,7 +130,26 @@ func main() {
 	if debug9p.IsUndefined() {
 		debug9p = js.ValueOf(false)
 	}
+	// cached9p := metacache.New(root.Namespace())
+	// cached9p.SetLogger(slogger.New(slog.LevelDebug))
+	// run9p := virtio9p.Setup(cached9p, inst, debug9p.Bool())
 	run9p := virtio9p.Setup(root.Namespace(), inst, debug9p.Bool())
+
+	// experimental 9p server over ... 9p.
+	// this ends up being much slower than using a messagechannel for the 9p connection.
+	p9fs := fskit.OpenFunc(func(ctx context.Context, path string) (fs.File, error) {
+		p1, p2 := pipe.New(false)
+		var o []p9.ServerOpt
+		if true {
+			o = append(o, p9.WithServerLogger(ulog.Log))
+		}
+		srv := p9.NewServer(p9kit.Attacher(root.Namespace(), p9kit.WithMemAttrStore()), o...)
+		go srv.Handle(p2, p2)
+		return fskit.NewStreamFile(p1, p1, p1, "<9p-connection>"), nil
+	})
+	if err := root.Namespace().Bind(p9fs, ".", "#9psrv"); err != nil {
+		log.Fatal(err)
+	}
 
 	// setup root bindings
 	rootBindings := []struct {
@@ -173,27 +209,62 @@ func main() {
 		log.Fatal(err)
 	}
 
-	// load environment rootfs
+	// load environment base and scratch
 	startTime = time.Now()
-	envRoot := memfs.New()
-	var envRootExists bool
+	envBase, err := fs.Sub(bundleFS, "rootfs")
+	if err != nil {
+		log.Fatal(err)
+	}
+	var envScratch fs.FS = memfs.New()
+	root.Namespace().Bind(envScratch, ".", "#scratch")
 	if !env.IsUndefined() {
-		envRootExists, _ = fs.DirExists(opfs, fmt.Sprintf("env/%s/root", envUUID))
-	}
-	if envRootExists {
-		updateLoader("Loading custom environment...")
-		log.Println("using custom env root")
-		if err := fs.CopyFS(opfs, fmt.Sprintf("env/%s/root", envUUID), envRoot, "."); err != nil {
-			log.Fatal(err)
+		if rootExists, _ := fs.DirExists(opfs, fmt.Sprintf("env/%s/root", envUUID)); rootExists {
+			updateLoader("Loading custom environment...")
+			log.Println("using custom env base")
+			envBase, err = fs.Sub(opfs, fmt.Sprintf("env/%s/root", envUUID))
+			if err != nil {
+				log.Fatal(err)
+			}
 		}
-	} else {
-		if err := fs.CopyFS(bundleFS, "rootfs", envRoot, "."); err != nil {
-			log.Fatal(err)
+		if overlayExists, _ := fs.DirExists(opfs, fmt.Sprintf("env/%s/overlay", envUUID)); overlayExists {
+			updateLoader("Loading custom environment...")
+			log.Println("using env overlay")
+			envOverlay, err := fs.Sub(opfs, fmt.Sprintf("env/%s/overlay", envUUID))
+			if err != nil {
+				log.Fatal(err)
+			}
+			envBase = fskit.UnionFS{
+				envBase,
+				envOverlay,
+			}
 		}
 	}
-	root.Namespace().Bind(envRoot, ".", "#env")
+	root.Namespace().Bind(&cowfs.FS{Base: envBase, Overlay: envScratch}, ".", "#env")
+	root.Namespace().Bind(fskit.RawNode([]byte(Version+"\n")), ".", "#version")
 	envTime := time.Since(startTime)
-	log.Printf("env loaded in %v\n", envTime)
+	log.Printf("env (cow) loaded in %v\n", envTime)
+
+	// old way of loading env:
+	// startTime = time.Now()
+	// envRoot := memfs.New()
+	// var envRootExists bool
+	// if !env.IsUndefined() {
+	// 	envRootExists, _ = fs.DirExists(opfs, fmt.Sprintf("env/%s/root", envUUID))
+	// }
+	// if envRootExists {
+	// 	updateLoader("Loading custom environment...")
+	// 	log.Println("using custom env root")
+	// 	if err := fs.CopyFS(opfs, fmt.Sprintf("env/%s/root", envUUID), envRoot, "."); err != nil {
+	// 		log.Fatal(err)
+	// 	}
+	// } else {
+	// 	if err := fs.CopyFS(bundleFS, "rootfs", envRoot, "."); err != nil {
+	// 		log.Fatal(err)
+	// 	}
+	// }
+	// root.Namespace().Bind(envRoot, ".", "#env")
+	// envTime = time.Since(startTime)
+	// log.Printf("env loaded in %v\n", envTime)
 
 	// setup vm
 	vmraw, err := fs.ReadFile(root.Namespace(), "vm/new/default")
@@ -219,8 +290,16 @@ func main() {
 		}
 	}
 
+	// todo: timeout
+	publishURL, err := jsutil.AwaitErr(apptronCfg.Call("publishURL"))
+	if err != nil {
+		log.Fatal(err)
+	}
 	profile := []string{
+		fmt.Sprintf("export ENV_EMBED=%d", map[bool]int{true: 1, false: 0}[embedded]),
 		fmt.Sprintf("export USER=%s", username),
+		fmt.Sprintf("export ENV_MODE=%s", mode),
+		fmt.Sprintf("export PUBLIC_URL=%s", publishURL.String()),
 	}
 	if username != "" {
 		profile = append(profile, fmt.Sprintf("export HOME=/home/%s", username))
@@ -241,9 +320,10 @@ func main() {
 		"rw",
 		"root=host9p",
 		"rootfstype=9p",
-		fmt.Sprintf("rootflags=trans=virtio,version=9p2000.L,aname=vm/%s/fsys,cache=loose,msize=131072", vm),
+		fmt.Sprintf("rootflags=trans=virtio,version=9p2000.L,aname=vm/%s/fsys,cache=none,msize=131072", vm),
 		"mem=1008M",
 		"memmap=16M$1008M",
+		"loglevel=3",
 	}
 	ctlcmd := []string{
 		"start",
@@ -267,6 +347,7 @@ func main() {
 	// 	if err := fsutil.WaitFor(ctx, root.Namespace(), fmt.Sprintf("vm/%s/fsys/run/shm9p.lock", vm), true); err != nil {
 	// 		log.Fatal(err)
 	// 	}
+	// 	// log.Println("shm9p ready!")
 	// 	shmpipe, err := fs.OpenFile(root.Namespace(), fmt.Sprintf("vm/%s/shmpipe0", vm), os.O_RDWR, 0)
 	// 	if err != nil {
 	// 		log.Fatal(err)
@@ -285,6 +366,7 @@ func main() {
 	// 	if len(entries) == 0 {
 	// 		log.Fatal("vmfs is empty, this should not happen")
 	// 	}
+	// 	// log.Println("vmfs:", entries)
 	// 	if err := root.Namespace().Bind(vmfs, ".", fmt.Sprintf("vm/%s/9proot", vm)); err != nil {
 	// 		log.Fatal(err)
 	// 	}
@@ -350,6 +432,10 @@ func main() {
 				if err := root.Bind(args[1], args[2]); err != nil {
 					log.Fatal(err)
 				}
+
+			case "reload":
+				js.Global().Get("location").Call("reload")
+
 			case "bundle":
 				if len(args) < 1 {
 					fmt.Println("usage: bundle <name>")
@@ -420,14 +506,15 @@ func main() {
 	}
 
 	// load environment buildfs
-	startTime = time.Now()
-	envBuild := memfs.New()
-	if err := fs.CopyFS(bundleFS, "rootfs", envBuild, "."); err != nil {
+	var buildScratch fs.FS = memfs.New()
+	root.Namespace().Bind(buildScratch, ".", "#envbuild")
+	buildBase, err := fs.Sub(bundleFS, "rootfs")
+	if err != nil {
 		log.Fatal(err)
 	}
-	root.Namespace().Bind(envBuild, ".", "envbuild")
-	envBuildTime := time.Since(startTime)
-	log.Printf("env build loaded in %v\n", envBuildTime)
+	if err := root.Namespace().Bind(&cowfs.FS{Base: buildBase, Overlay: buildScratch}, ".", fmt.Sprintf("vm/%s/fsys/apptron/.buildroot", vm)); err != nil {
+		log.Fatal(err)
+	}
 
 	updateLoader("Syncing filesystem...")
 
@@ -538,7 +625,7 @@ func main() {
 			if err != nil {
 				log.Fatal(err)
 			}
-			publicSyncFS := syncfs.New(localPublicFS, remotePublicFS, 3*time.Second)
+			publicSyncFS := syncfs.New(localPublicFS, remotePublicFS, 2*time.Second)
 			if err := publicSyncFS.Sync(); err != nil {
 				log.Printf("err syncing: %v\n", err)
 			}

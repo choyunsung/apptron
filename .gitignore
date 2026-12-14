@@ -10,3 +10,13 @@ node_modules
 /assets/wanix.js
 kernel/bzImage
 .env.local
+go.work.sum
+go.work
+/wanix
+test-results/
+tests/test-results/
+tests/playwright-report/
+tests/.auth/
+.claude/settings.local.json
+.claude/worktrees/
+.claude/plans/
